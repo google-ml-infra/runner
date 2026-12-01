@@ -206,6 +206,7 @@ namespace GitHub.Runner.Common.Tests.Worker
         [Trait("Category", "Worker")]
         [InlineData("us-west1-docker.pkg.dev/proj/repo/image@sha256:abc", "_json_key", "{\"private_key\": \"k\"}", true, "us-west1-docker.pkg.dev")]
         [InlineData("ubuntu:24.04", "user", "pass", true, "https://index.docker.io/v1/")]
+        [InlineData("registry.example:5000/team/image", "user", "pass", true, "registry.example:5000")]
         [InlineData("ghcr.io/org/image", "user", "", true, null)] // e.g. a fork PR, where secrets are empty
         [InlineData("ghcr.io/org/image", null, "pass", true, null)]
         [InlineData("ghcr.io/org/image", "user", "pass", false, null)] // no owner, so nothing would clean it up
@@ -256,38 +257,47 @@ namespace GitHub.Runner.Common.Tests.Worker
         [Theory]
         [Trait("Level", "L0")]
         [Trait("Category", "Worker")]
-        [InlineData("404,running", null, "pull-pool-abc123")]
-        [InlineData("running", HttpStatusCode.Forbidden, null)]
-        [InlineData("running", HttpStatusCode.Conflict, null)]
-        public async Task PrepareJobAsync_CreatesImagePullSecretOnce(string reads, HttpStatusCode? secretCreateError, string expectedPullSecret)
+        [InlineData("404,running", "created", "pull-pool-abc123")]
+        [InlineData("running", "Forbidden", null)]
+        [InlineData("running", "Conflict", null)]
+        [InlineData("running", "timeout", null)] // an HTTP timeout, not the job being cancelled
+        public async Task PrepareJobAsync_CreatesImagePullSecretOnce(string reads, string secretCreate, string expectedPullSecret)
         {
             var coreV1 = new Mock<ICoreV1Operations>();
             var createSecret = coreV1.Setup(c => c.CreateNamespacedSecretWithHttpMessagesAsync(It.IsAny<V1Secret>(), "ns", It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()));
+            Exception secretCreateError = secretCreate switch
+            {
+                "created" => null,
+                "timeout" => new TaskCanceledException(),
+                var status => HttpError(Enum.Parse<HttpStatusCode>(status)),
+            };
             if (secretCreateError == null)
             {
                 createSecret.ReturnsAsync(new HttpOperationResponse<V1Secret> { Body = new V1Secret() });
             }
             else
             {
-                createSecret.ThrowsAsync(HttpError(secretCreateError.Value));
+                createSecret.ThrowsAsync(secretCreateError);
             }
             var jobContainer = new ContainerInfo { ContainerImage = "registry.example/team/image", IsJobContainer = true, RegistryServer = "registry.example", RegistryAuthUsername = "user", RegistryAuthPassword = "pass" };
+            var pullSecretsAtPodCreate = new List<string>();
 
-            await RunPrepareJobAsync(coreV1, jobContainer, reads);
+            await RunPrepareJobAsync(coreV1, jobContainer, reads, pullSecretsAtPodCreate: pullSecretsAtPodCreate);
 
             var secret = Assert.Single(CallArguments<V1Secret>(coreV1, nameof(ICoreV1Operations.CreateNamespacedSecretWithHttpMessagesAsync)));
             Assert.Equal("pull-pool-abc123", secret.Metadata.Name);
-            var pods = CallArguments<V1Pod>(coreV1, nameof(ICoreV1Operations.CreateNamespacedPodWithHttpMessagesAsync));
-            Assert.Equal(reads.Split(',').Length, pods.Count);
-            Assert.All(pods, pod => Assert.Equal(expectedPullSecret, pod.Spec.ImagePullSecrets?.SingleOrDefault()?.Name));
+            // Recorded as each pod was created: every attempt passes the same pod object, so looking at it
+            // afterwards would only show its final state.
+            Assert.Equal(Enumerable.Repeat(expectedPullSecret, reads.Split(',').Length), pullSecretsAtPodCreate);
         }
 
         // Runs PrepareJobAsync as runner pod "pool-abc123" in namespace "ns", with the pod calls mocked.
-        private async Task RunPrepareJobAsync(Mock<ICoreV1Operations> coreV1, ContainerInfo jobContainer, string reads, bool runnerPodGoneOnRetry = false, [CallerMemberName] string testName = "")
+        private async Task RunPrepareJobAsync(Mock<ICoreV1Operations> coreV1, ContainerInfo jobContainer, string reads, bool runnerPodGoneOnRetry = false, List<string> pullSecretsAtPodCreate = null, [CallerMemberName] string testName = "")
         {
             var client = new Mock<IKubernetes>();
             client.Setup(c => c.CoreV1).Returns(coreV1.Object);
             coreV1.Setup(c => c.CreateNamespacedPodWithHttpMessagesAsync(It.IsAny<V1Pod>(), "ns", It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()))
+                .Callback(new InvocationAction(call => pullSecretsAtPodCreate?.Add(((V1Pod)call.Arguments[0]).Spec.ImagePullSecrets?.SingleOrDefault()?.Name)))
                 .ReturnsAsync(new HttpOperationResponse<V1Pod> { Body = new V1Pod() });
             coreV1.Setup(c => c.DeleteNamespacedPodWithHttpMessagesAsync(It.IsAny<string>(), "ns", It.IsAny<V1DeleteOptions>(), It.IsAny<string>(), It.IsAny<int?>(), It.IsAny<bool?>(), It.IsAny<bool?>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(NotFound());
