@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using GitHub.DistributedTask.Pipelines.ContextData;
 using GitHub.Runner.Common;
@@ -9,6 +10,7 @@ using GitHub.Runner.Common.Util;
 using GitHub.Runner.Sdk;
 using k8s;
 using k8s.Models;
+using Newtonsoft.Json.Linq;
 
 namespace GitHub.Runner.Worker.Container
 {
@@ -75,11 +77,17 @@ namespace GitHub.Runner.Worker.Container
 
             // Tie the workflow pod to the runner pod so it can't outlive it: a runner-pod label for
             // orphan detection and an owner reference so Kubernetes GC deletes it with the runner pod.
+            V1OwnerReference ownerRef = null;
             if (!string.IsNullOrEmpty(runnerPodName))
             {
-                var ownerRef = await GetRunnerPodOwnerReferenceAsync(context, client, runnerPodName, namespaceVal);
+                ownerRef = await GetRunnerPodOwnerReferenceAsync(context, client, runnerPodName, namespaceVal);
                 ApplyRunnerPodLink(pod, runnerPodName, ownerRef);
             }
+
+            // The workflow's `container.credentials` reach the kubelet as an image pull secret. It's created once
+            // here rather than per attempt, so a recreated pod reuses it.
+            var pullSecretName = await CreateImagePullSecretAsync(context, client, namespaceVal, jobContainer, runnerPodName, ownerRef);
+            AddImagePullSecret(pod, pullSecretName);
 
             // The pod can be removed before it starts, e.g. when the cluster autoscaler deletes the node it was
             // just bound to. That's transient: the node is already cordoned, so recreate the pod (same name, so
@@ -615,6 +623,118 @@ namespace GitHub.Runner.Worker.Container
                 pod.Metadata.OwnerReferences ??= new List<V1OwnerReference>();
                 pod.Metadata.OwnerReferences.Add(ownerRef);
             }
+        }
+
+        // The key Docker and the kubelet use for Docker Hub, whose image names carry no registry host.
+        private const string DockerHubRegistryServer = "https://index.docker.io/v1/";
+
+        // Creates the image pull secret for the workflow's `container.credentials` and returns its name, or null
+        // if there are no credentials or it couldn't be created. This never fails the job: without the secret the
+        // pod starts the way it did before pull secrets were supported, pulling with the node's own credentials.
+        private async Task<string> CreateImagePullSecretAsync(IExecutionContext context, IKubernetes client, string namespaceVal, ContainerInfo jobContainer, string runnerPodName, V1OwnerReference ownerRef)
+        {
+            if (string.IsNullOrEmpty(jobContainer.RegistryAuthUsername) || string.IsNullOrEmpty(jobContainer.RegistryAuthPassword))
+            {
+                return null;
+            }
+
+            // The password is already masked as a job secret, but its "username:password" base64 form is not.
+            HostContext.SecretMasker.AddValue(EncodeRegistryAuth(jobContainer));
+
+            var notUsed = $"Warning: The registry credentials for {jobContainer.ContainerImage} will not be used, so the image pull only succeeds if the node can pull it without them.";
+            var secret = BuildImagePullSecret(jobContainer, runnerPodName, ownerRef);
+            if (secret == null)
+            {
+                context.Warning($"{notUsed} The runner pod could not be looked up to own the image pull secret.");
+                return null;
+            }
+
+            try
+            {
+                await client.CoreV1.CreateNamespacedSecretAsync(secret, namespaceVal, cancellationToken: context.CancellationToken);
+            }
+            catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // Only the status code or exception type is logged, not the response body or exception message,
+                // so nothing from the request can end up in the job log.
+                var reason = ex is k8s.Autorest.HttpOperationException httpEx && httpEx.Response != null
+                    ? $"HTTP {(int)httpEx.Response.StatusCode} {httpEx.Response.StatusCode}"
+                    : ex.GetType().Name;
+                context.Warning($"{notUsed} Creating the image pull secret {secret.Metadata.Name} failed ({reason}).");
+                return null;
+            }
+
+            context.Debug($"Created image pull secret {secret.Metadata.Name} for {jobContainer.ContainerImage}.");
+            return secret.Metadata.Name;
+        }
+
+        // Builds the dockerconfigjson secret the kubelet pulls the job image with, like createDockerSecret in V1
+        // runner-container-hooks. Returns null without both a username and a password (e.g. a fork PR, where
+        // secrets are empty) or without the runner pod as owner. The runner may create secrets but not delete
+        // them, so only Kubernetes GC removes this one; unowned, it would keep the credentials after the job.
+        internal static V1Secret BuildImagePullSecret(ContainerInfo jobContainer, string runnerPodName, V1OwnerReference ownerRef)
+        {
+            if (string.IsNullOrEmpty(jobContainer.RegistryAuthUsername) || string.IsNullOrEmpty(jobContainer.RegistryAuthPassword) ||
+                string.IsNullOrEmpty(runnerPodName) || ownerRef == null)
+            {
+                return null;
+            }
+
+            var server = string.IsNullOrEmpty(jobContainer.RegistryServer) ? DockerHubRegistryServer : jobContainer.RegistryServer;
+            var dockerConfig = new JObject
+            {
+                ["auths"] = new JObject
+                {
+                    [server] = new JObject
+                    {
+                        ["username"] = jobContainer.RegistryAuthUsername,
+                        ["password"] = jobContainer.RegistryAuthPassword,
+                        ["auth"] = EncodeRegistryAuth(jobContainer),
+                    },
+                },
+            };
+
+            return new V1Secret
+            {
+                ApiVersion = "v1",
+                Kind = "Secret",
+                Type = "kubernetes.io/dockerconfigjson",
+                Immutable = true,
+                Metadata = new V1ObjectMeta
+                {
+                    // Named after the runner pod, like its certs-<runnerPod> secret.
+                    Name = $"pull-{runnerPodName}",
+                    Labels = runnerPodName.Length <= MaxLabelValueLength ? new Dictionary<string, string> { { RunnerPodLabelKey, runnerPodName } } : null,
+                    OwnerReferences = new List<V1OwnerReference> { ownerRef },
+                },
+                Data = new Dictionary<string, byte[]>
+                {
+                    { ".dockerconfigjson", Encoding.UTF8.GetBytes(dockerConfig.ToString(Newtonsoft.Json.Formatting.None)) },
+                },
+            };
+        }
+
+        // The "auth" field of a docker config entry: base64 of "username:password".
+        private static string EncodeRegistryAuth(ContainerInfo jobContainer)
+        {
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes($"{jobContainer.RegistryAuthUsername}:{jobContainer.RegistryAuthPassword}"));
+        }
+
+        // Adds the pull secret to the pod, after any imagePullSecrets the extension template already set.
+        internal static void AddImagePullSecret(V1Pod pod, string secretName)
+        {
+            if (string.IsNullOrEmpty(secretName))
+            {
+                return;
+            }
+
+            var pullSecrets = new List<V1LocalObjectReference>(pod.Spec.ImagePullSecrets ?? Enumerable.Empty<V1LocalObjectReference>());
+            pullSecrets.Add(new V1LocalObjectReference { Name = secretName });
+            pod.Spec.ImagePullSecrets = pullSecrets;
         }
 
         private async Task<T> ExecuteK8sRequestAsync<T>(IExecutionContext context, Func<Task<T>> request, bool logNotFound = true)

@@ -17,6 +17,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using GitHub.Runner.Worker;
@@ -25,6 +27,7 @@ using k8s;
 using k8s.Autorest;
 using k8s.Models;
 using Moq;
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace GitHub.Runner.Common.Tests.Worker
@@ -178,6 +181,110 @@ namespace GitHub.Runner.Common.Tests.Worker
         public async Task PrepareJobAsync_RecreatesLostWorkflowPod(string reads, bool runnerPodGoneOnRetry, int expectedCreates, string expectedError)
         {
             var coreV1 = new Mock<ICoreV1Operations>();
+            var jobContainer = new ContainerInfo { ContainerImage = "image", IsJobContainer = true };
+
+            var prepare = RunPrepareJobAsync(coreV1, jobContainer, reads, runnerPodGoneOnRetry);
+            if (expectedError == null)
+            {
+                await prepare;
+                Assert.Equal("10.0.0.1", jobContainer.ContainerIP);
+            }
+            else
+            {
+                var ex = await Assert.ThrowsAnyAsync<Exception>(() => prepare);
+                Assert.Contains(expectedError, ex.Message);
+            }
+
+            coreV1.Verify(c => c.CreateNamespacedPodWithHttpMessagesAsync(It.IsAny<V1Pod>(), "ns", It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()), Times.Exactly(expectedCreates));
+            // The job has no registry credentials, so no pull secret is created.
+            Assert.Empty(CallArguments<V1Secret>(coreV1, nameof(ICoreV1Operations.CreateNamespacedSecretWithHttpMessagesAsync)));
+        }
+
+        // The last value is the registry key expected in the docker config, or null when no secret is built.
+        [Theory]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        [InlineData("us-west1-docker.pkg.dev/proj/repo/image@sha256:abc", "_json_key", "{\"private_key\": \"k\"}", true, "us-west1-docker.pkg.dev")]
+        [InlineData("ubuntu:24.04", "user", "pass", true, "https://index.docker.io/v1/")]
+        [InlineData("ghcr.io/org/image", "user", "", true, null)] // e.g. a fork PR, where secrets are empty
+        [InlineData("ghcr.io/org/image", null, "pass", true, null)]
+        [InlineData("ghcr.io/org/image", "user", "pass", false, null)] // no owner, so nothing would clean it up
+        public void BuildImagePullSecret_OnlyWithCredentialsAndOwner(string image, string username, string password, bool hasOwner, string expectedServer)
+        {
+            var jobContainer = new ContainerInfo
+            {
+                ContainerImage = image,
+                RegistryServer = DockerUtil.ParseRegistryHostnameFromImageName(image),
+                RegistryAuthUsername = username,
+                RegistryAuthPassword = password,
+            };
+            var ownerRef = hasOwner ? new V1OwnerReference { ApiVersion = "v1", Kind = "Pod", Name = "pool-abc123", Uid = "uid-1" } : null;
+
+            var secret = KubernetesManager.BuildImagePullSecret(jobContainer, "pool-abc123", ownerRef);
+
+            if (expectedServer == null)
+            {
+                Assert.Null(secret);
+                return;
+            }
+            Assert.Equal("pull-pool-abc123", secret.Metadata.Name);
+            Assert.Equal("kubernetes.io/dockerconfigjson", secret.Type);
+            Assert.True(secret.Immutable);
+            Assert.Same(ownerRef, Assert.Single(secret.Metadata.OwnerReferences));
+            Assert.Equal("pool-abc123", secret.Metadata.Labels[KubernetesManager.RunnerPodLabelKey]);
+            var entry = JObject.Parse(Encoding.UTF8.GetString(secret.Data[".dockerconfigjson"]))["auths"][expectedServer];
+            Assert.Equal(username, (string)entry["username"]);
+            Assert.Equal(password, (string)entry["password"]);
+            Assert.Equal($"{username}:{password}", Encoding.UTF8.GetString(Convert.FromBase64String((string)entry["auth"])));
+        }
+
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public void AddImagePullSecret_KeepsTemplateSecrets()
+        {
+            var pod = new V1Pod { Spec = new V1PodSpec { ImagePullSecrets = new List<V1LocalObjectReference> { new V1LocalObjectReference { Name = "from-template" } } } };
+
+            KubernetesManager.AddImagePullSecret(pod, "pull-pool-abc123");
+            KubernetesManager.AddImagePullSecret(pod, null);
+
+            Assert.Equal(new[] { "from-template", "pull-pool-abc123" }, pod.Spec.ImagePullSecrets.Select(s => s.Name));
+        }
+
+        // The pull secret is created once, before the pod, so a recreated pod reuses it. If it can't be created
+        // (e.g. 403 because the runner's Role doesn't allow it yet), the job still starts, without it.
+        [Theory]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        [InlineData("404,running", null, "pull-pool-abc123")]
+        [InlineData("running", HttpStatusCode.Forbidden, null)]
+        [InlineData("running", HttpStatusCode.Conflict, null)]
+        public async Task PrepareJobAsync_CreatesImagePullSecretOnce(string reads, HttpStatusCode? secretCreateError, string expectedPullSecret)
+        {
+            var coreV1 = new Mock<ICoreV1Operations>();
+            var createSecret = coreV1.Setup(c => c.CreateNamespacedSecretWithHttpMessagesAsync(It.IsAny<V1Secret>(), "ns", It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()));
+            if (secretCreateError == null)
+            {
+                createSecret.ReturnsAsync(new HttpOperationResponse<V1Secret> { Body = new V1Secret() });
+            }
+            else
+            {
+                createSecret.ThrowsAsync(HttpError(secretCreateError.Value));
+            }
+            var jobContainer = new ContainerInfo { ContainerImage = "registry.example/team/image", IsJobContainer = true, RegistryServer = "registry.example", RegistryAuthUsername = "user", RegistryAuthPassword = "pass" };
+
+            await RunPrepareJobAsync(coreV1, jobContainer, reads);
+
+            var secret = Assert.Single(CallArguments<V1Secret>(coreV1, nameof(ICoreV1Operations.CreateNamespacedSecretWithHttpMessagesAsync)));
+            Assert.Equal("pull-pool-abc123", secret.Metadata.Name);
+            var pods = CallArguments<V1Pod>(coreV1, nameof(ICoreV1Operations.CreateNamespacedPodWithHttpMessagesAsync));
+            Assert.Equal(reads.Split(',').Length, pods.Count);
+            Assert.All(pods, pod => Assert.Equal(expectedPullSecret, pod.Spec.ImagePullSecrets?.SingleOrDefault()?.Name));
+        }
+
+        // Runs PrepareJobAsync as runner pod "pool-abc123" in namespace "ns", with the pod calls mocked.
+        private async Task RunPrepareJobAsync(Mock<ICoreV1Operations> coreV1, ContainerInfo jobContainer, string reads, bool runnerPodGoneOnRetry = false, [CallerMemberName] string testName = "")
+        {
             var client = new Mock<IKubernetes>();
             client.Setup(c => c.CoreV1).Returns(coreV1.Object);
             coreV1.Setup(c => c.CreateNamespacedPodWithHttpMessagesAsync(It.IsAny<V1Pod>(), "ns", It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()))
@@ -208,40 +315,38 @@ namespace GitHub.Runner.Common.Tests.Worker
             ec.Setup(x => x.Global).Returns(new GlobalContext());
             ec.Setup(x => x.JobContext).Returns(new JobContext());
             ec.Setup(x => x.CancellationToken).Returns(CancellationToken.None);
-            using var hc = new TestHostContext(this);
+            using var hc = new TestHostContext(this, testName);
             var manager = new KubernetesManager { PollInterval = TimeSpan.Zero, RecreateDelay = TimeSpan.Zero };
             manager.Initialize(hc);
             manager.SetK8sClient(client.Object, "ns");
-            var jobContainer = new ContainerInfo { ContainerImage = "image", IsJobContainer = true };
 
             Environment.SetEnvironmentVariable("ACTIONS_RUNNER_POD_NAME", "pool-abc123");
             Environment.SetEnvironmentVariable("ACTIONS_RUNNER_CONTAINER_HOOK_TEMPLATE", "/nonexistent/extension.yaml");
             try
             {
-                var prepare = manager.PrepareJobAsync(ec.Object, new List<ContainerInfo> { jobContainer });
-                if (expectedError == null)
-                {
-                    await prepare;
-                    Assert.Equal("10.0.0.1", jobContainer.ContainerIP);
-                }
-                else
-                {
-                    var ex = await Assert.ThrowsAnyAsync<Exception>(() => prepare);
-                    Assert.Contains(expectedError, ex.Message);
-                }
+                await manager.PrepareJobAsync(ec.Object, new List<ContainerInfo> { jobContainer });
             }
             finally
             {
                 Environment.SetEnvironmentVariable("ACTIONS_RUNNER_POD_NAME", null);
                 Environment.SetEnvironmentVariable("ACTIONS_RUNNER_CONTAINER_HOOK_TEMPLATE", null);
             }
+        }
 
-            coreV1.Verify(c => c.CreateNamespacedPodWithHttpMessagesAsync(It.IsAny<V1Pod>(), "ns", It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()), Times.Exactly(expectedCreates));
+        // The object passed to every call of the given create method.
+        private static List<T> CallArguments<T>(Mock<ICoreV1Operations> coreV1, string method)
+        {
+            return coreV1.Invocations.Where(i => i.Method.Name == method).Select(i => (T)i.Arguments[0]).ToList();
         }
 
         private static HttpOperationException NotFound()
         {
-            return new HttpOperationException { Response = new HttpResponseMessageWrapper(new HttpResponseMessage(HttpStatusCode.NotFound), string.Empty) };
+            return HttpError(HttpStatusCode.NotFound);
+        }
+
+        private static HttpOperationException HttpError(HttpStatusCode status)
+        {
+            return new HttpOperationException { Response = new HttpResponseMessageWrapper(new HttpResponseMessage(status), string.Empty) };
         }
     }
 }
