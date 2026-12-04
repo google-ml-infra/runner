@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
+using System.Threading;
 using System.Threading.Tasks;
 using GitHub.DistributedTask.Pipelines.ContextData;
 using GitHub.Runner.Common;
@@ -54,6 +56,15 @@ namespace GitHub.Runner.Worker.Container
             }
 
             var runnerPodName = Environment.GetEnvironmentVariable("ACTIONS_RUNNER_POD_NAME");
+
+            // A multi-host pool runs the job on several identical workflow pods, created together as one JobSet.
+            var numberOfHosts = ParseNumberOfHosts(Environment.GetEnvironmentVariable("ACTIONS_RUNNER_NUMBER_OF_HOSTS"));
+            if (numberOfHosts > 1)
+            {
+                await PrepareJobSetAsync(context, jobContainer, runnerPodName, numberOfHosts);
+                return;
+            }
+
             string podName;
             if (!string.IsNullOrEmpty(runnerPodName))
             {
@@ -124,12 +135,284 @@ namespace GitHub.Runner.Worker.Container
 
             try
             {
-                return await WaitForPodIPAsync(client, podName, namespaceVal, context, startTime);
+                return await WaitForPodIPAsync(client, podName, namespaceVal, context, startTime, context.CancellationToken);
             }
             catch
             {
                 await DeleteWorkflowPodQuietlyAsync(context, client, podName, namespaceVal);
                 throw;
+            }
+        }
+
+        private const string JobSetGroup = "jobset.x-k8s.io";
+        private const string JobSetVersion = "v1alpha2";
+        private const string JobSetPlural = "jobsets";
+        private const string JobSetReplicatedJobName = "workers";
+        private const int MaxEventMessageLength = 300;
+        private const string JobSetNameLabelKey = "jobset.sigs.k8s.io/jobset-name";
+        private const string JobCompletionIndexKey = "batch.kubernetes.io/job-completion-index";
+        private const int JobSetNameSuffixLength = 30;
+
+        // How long the JobSet controller gets to create the pods. A property so tests can set it to zero.
+        internal TimeSpan JobSetPodsCreatedTimeout { get; set; } = TimeSpan.FromMinutes(2);
+
+        internal static int ParseNumberOfHosts(string value)
+        {
+            return int.TryParse(value, out var hosts) && hosts > 1 ? hosts : 1;
+        }
+
+        // "jobset-" plus the end of the runner pod name, which is where its unique suffix is (the start is the
+        // pool name). Same naming as runner-container-hooks. At most 37 characters, so the pod names JobSet
+        // derives from it (<name>-workers-0-<index>-<5 chars>) fit in 63.
+        internal static string GetJobSetName(string runnerPodName)
+        {
+            var suffix = runnerPodName.Length > JobSetNameSuffixLength
+                ? runnerPodName.Substring(runnerPodName.Length - JobSetNameSuffixLength)
+                : runnerPodName;
+            return $"jobset-{suffix}";
+        }
+
+        // Multi-host: creates a JobSet with one workflow pod per host and waits for all of them. Every pod is
+        // the same pod a single-host job gets. Nothing is recreated here: if a pod is lost the job fails.
+        private async Task PrepareJobSetAsync(IExecutionContext context, ContainerInfo jobContainer, string runnerPodName, int numberOfHosts)
+        {
+            if (string.IsNullOrEmpty(runnerPodName))
+            {
+                throw new InvalidOperationException("ACTIONS_RUNNER_POD_NAME is required to run a multi-host job.");
+            }
+
+            var jobSetName = GetJobSetName(runnerPodName);
+            jobContainer.ContainerId = jobSetName;
+            context.JobContext.Container["id"] = new StringContextData(jobSetName);
+
+            var (client, namespaceVal) = GetK8sClient();
+
+            // Outside this runner, the JobSet is only cleaned up through its owner reference to the runner pod,
+            // so unlike the single workflow pod it is never created without one.
+            var ownerRef = await GetRunnerPodOwnerReferenceAsync(context, client, runnerPodName, namespaceVal, "the JobSet can't be created without it");
+            if (ownerRef == null)
+            {
+                throw new InvalidOperationException($"Runner pod {runnerPodName} could not be looked up to own JobSet {jobSetName}, so the JobSet was not created.");
+            }
+
+            var jobSet = BuildJobSet(jobSetName, BuildPodSpec(context, jobSetName, jobContainer), numberOfHosts, runnerPodName, ownerRef);
+
+            var startTime = DateTime.UtcNow;
+            context.Output($"Creating JobSet '{jobSetName}' with {numberOfHosts} hosts...");
+            try
+            {
+                await ExecuteK8sRequestAsync(context, async () =>
+                {
+                    return await client.CustomObjects.CreateNamespacedCustomObjectAsync(jobSet, JobSetGroup, JobSetVersion, namespaceVal, JobSetPlural, cancellationToken: context.CancellationToken);
+                });
+            }
+            // A 403 is only a permission problem when the API server says so. Admission webhooks and policies
+            // answer 403 as well, and those keep the server's own error.
+            catch (k8s.Autorest.HttpOperationException ex) when (ex.Response?.StatusCode == System.Net.HttpStatusCode.Forbidden && ex.Response.Content?.Contains("cannot create resource") == true)
+            {
+                throw new InvalidOperationException($"The runner's service account is not allowed to create jobsets ({JobSetGroup}) in namespace {namespaceVal}. A multi-host pool needs create and delete on jobsets in the runner's role.", ex);
+            }
+            catch (k8s.Autorest.HttpOperationException ex) when (IsNotFound(ex))
+            {
+                throw new InvalidOperationException($"The JobSet API ({JobSetGroup}/{JobSetVersion}) is not installed on this cluster, so a multi-host job can't run on it.", ex);
+            }
+
+            try
+            {
+                var workerIPs = await WaitForJobSetPodIPsAsync(context, client, jobSetName, namespaceVal, numberOfHosts, startTime);
+                jobContainer.WorkerIPs = workerIPs;
+                jobContainer.ContainerIP = workerIPs[0];
+                jobContainer.IsAlpine = false;
+                context.Output($"All {numberOfHosts} workflow pods are ready");
+                context.Debug($"Workflow pod IPs by host index: {string.Join(", ", workerIPs)}");
+            }
+            catch
+            {
+                await DeleteJobSetQuietlyAsync(context, jobSetName);
+                throw;
+            }
+        }
+
+        // The JobSet has no typed model in the Kubernetes client, so it's a dictionary around the typed metadata,
+        // job spec and pod template. One replicated job with a pod per host and no retries, like
+        // runner-container-hooks. The owner reference goes on the JobSet rather than the pod template: the Job
+        // controller doesn't copy owner references to pods, and deleting the JobSet removes its Jobs and pods.
+        internal static Dictionary<string, object> BuildJobSet(string jobSetName, V1Pod pod, int numberOfHosts, string runnerPodName, V1OwnerReference ownerRef)
+        {
+            ArgUtil.NotNull(ownerRef, nameof(ownerRef));
+
+            var jobSetLabels = new Dictionary<string, string>();
+            var podLabels = new Dictionary<string, string>(pod.Metadata?.Labels ?? new Dictionary<string, string>());
+            if (runnerPodName.Length <= MaxLabelValueLength)
+            {
+                jobSetLabels[RunnerPodLabelKey] = runnerPodName;
+                podLabels[RunnerPodLabelKey] = runnerPodName;
+            }
+
+            var jobSpec = new V1JobSpec
+            {
+                Parallelism = numberOfHosts,
+                Completions = numberOfHosts,
+                CompletionMode = "Indexed",
+                BackoffLimit = 0,
+                Template = new V1PodTemplateSpec
+                {
+                    Metadata = new V1ObjectMeta { Labels = podLabels, Annotations = pod.Metadata?.Annotations },
+                    Spec = pod.Spec
+                }
+            };
+
+            return new Dictionary<string, object>
+            {
+                ["apiVersion"] = $"{JobSetGroup}/{JobSetVersion}",
+                ["kind"] = "JobSet",
+                ["metadata"] = new V1ObjectMeta { Name = jobSetName, Labels = jobSetLabels, OwnerReferences = new List<V1OwnerReference> { ownerRef } },
+                ["spec"] = new Dictionary<string, object>
+                {
+                    ["replicatedJobs"] = new List<object>
+                    {
+                        new Dictionary<string, object>
+                        {
+                            ["name"] = JobSetReplicatedJobName,
+                            ["template"] = new Dictionary<string, object> { ["spec"] = jobSpec }
+                        }
+                    }
+                }
+            };
+        }
+
+        // Waits for the JobSet controller to create a pod per host, then for every pod to be running with an IP.
+        // Returns the IPs ordered by completion index, so index 0 is the same host for the whole job.
+        private async Task<List<string>> WaitForJobSetPodIPsAsync(IExecutionContext context, IKubernetes client, string jobSetName, string namespaceVal, int numberOfHosts, DateTime startTime)
+        {
+            var pods = await WaitForJobSetPodsCreatedAsync(context, client, jobSetName, namespaceVal, numberOfHosts);
+
+            // Each pod is waited on exactly like a single workflow pod. When one fails, the rest stop waiting.
+            // Kubernetes also deletes the other pods once one has failed, so several waits can fail close
+            // together. Each failure is logged with its host, and the job fails with the first one seen rather
+            // than with whichever has the lowest index.
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
+            Exception firstFailure = null;
+            var waits = pods.Select(async (pod, hostIndex) =>
+            {
+                try
+                {
+                    return await WaitForPodIPAsync(client, pod.Metadata.Name, namespaceVal, context, startTime, cts.Token);
+                }
+                catch (Exception ex)
+                {
+                    if (ex is not OperationCanceledException)
+                    {
+                        context.Output($"Host {hostIndex} (workflow pod {pod.Metadata.Name}) failed: {ex.Message}");
+                        Interlocked.CompareExchange(ref firstFailure, ex, null);
+                    }
+                    cts.Cancel();
+                    throw;
+                }
+            }).ToList();
+
+            try
+            {
+                return (await Task.WhenAll(waits)).ToList();
+            }
+            catch when (firstFailure != null)
+            {
+                ExceptionDispatchInfo.Throw(firstFailure);
+                throw;
+            }
+        }
+
+        private async Task<List<V1Pod>> WaitForJobSetPodsCreatedAsync(IExecutionContext context, IKubernetes client, string jobSetName, string namespaceVal, int numberOfHosts)
+        {
+            var deadline = DateTime.UtcNow + JobSetPodsCreatedTimeout;
+            while (true)
+            {
+                var podList = await ExecuteK8sRequestAsync(context, async () =>
+                {
+                    return await client.CoreV1.ListNamespacedPodAsync(namespaceVal, labelSelector: $"{JobSetNameLabelKey}={jobSetName}", cancellationToken: context.CancellationToken);
+                });
+                var pods = podList?.Items ?? new List<V1Pod>();
+                if (pods.Count >= numberOfHosts)
+                {
+                    return OrderByCompletionIndex(pods, jobSetName, numberOfHosts);
+                }
+                if (DateTime.UtcNow >= deadline)
+                {
+                    var warnings = await GetJobSetWarningsAsync(context, client, jobSetName, namespaceVal);
+                    throw new TimeoutException($"JobSet {jobSetName} has {pods.Count} of {numberOfHosts} pods after {(int)JobSetPodsCreatedTimeout.TotalSeconds}s; the rest were not created.{warnings}");
+                }
+                await Task.Delay(PollInterval, context.CancellationToken);
+            }
+        }
+
+        // Best effort: the latest Warning events on the JobSet and its Job, which is where a rejected pod
+        // template or a quota problem shows up when the pods are never created. Empty if there are none or
+        // they can't be read.
+        private async Task<string> GetJobSetWarningsAsync(IExecutionContext context, IKubernetes client, string jobSetName, string namespaceVal)
+        {
+            try
+            {
+                var warnings = new List<Corev1Event>();
+                foreach (var name in new[] { jobSetName, $"{jobSetName}-{JobSetReplicatedJobName}-0" })
+                {
+                    var events = await client.CoreV1.ListNamespacedEventAsync(namespaceVal, fieldSelector: $"involvedObject.name={name}", cancellationToken: context.CancellationToken);
+                    warnings.AddRange(events?.Items?.Where(e => e.Type == "Warning") ?? Enumerable.Empty<Corev1Event>());
+                }
+
+                var latest = warnings
+                    .OrderBy(e => e.LastTimestamp ?? e.EventTime ?? e.Metadata?.CreationTimestamp ?? DateTime.MinValue)
+                    .Select(e => $"{e.Reason}: {(e.Message?.Length > MaxEventMessageLength ? e.Message.Substring(0, MaxEventMessageLength) + "..." : e.Message)}")
+                    .Distinct()
+                    .TakeLast(3)
+                    .ToList();
+                return latest.Count > 0 ? $" Latest warnings: {string.Join(" | ", latest)}" : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        // Expects one pod for each completion index 0..N-1. Anything else means a pod was already replaced, and
+        // the hosts could no longer be told apart by index.
+        private static List<V1Pod> OrderByCompletionIndex(IEnumerable<V1Pod> pods, string jobSetName, int numberOfHosts)
+        {
+            var ordered = pods.OrderBy(GetCompletionIndex).ToList();
+            if (ordered.Count != numberOfHosts || ordered.Where((pod, index) => GetCompletionIndex(pod) != index).Any())
+            {
+                throw new InvalidOperationException($"JobSet {jobSetName} does not have exactly one pod for each of its {numberOfHosts} hosts.");
+            }
+            return ordered;
+        }
+
+        // Kubernetes sets the index as an annotation, and on newer versions as a label too. -1 if neither is there.
+        private static int GetCompletionIndex(V1Pod pod)
+        {
+            string value = null;
+            if (pod.Metadata?.Annotations?.TryGetValue(JobCompletionIndexKey, out value) != true)
+            {
+                pod.Metadata?.Labels?.TryGetValue(JobCompletionIndexKey, out value);
+            }
+            return int.TryParse(value, out var index) ? index : -1;
+        }
+
+        // Deletes the JobSet; its Jobs, pods and headless service are garbage-collected after it. Never throws,
+        // and a JobSet that is already gone is fine.
+        private async Task DeleteJobSetQuietlyAsync(IExecutionContext context, string jobSetName)
+        {
+            try
+            {
+                var (client, namespaceVal) = GetK8sClient();
+                await client.CustomObjects.DeleteNamespacedCustomObjectAsync(JobSetGroup, JobSetVersion, namespaceVal, JobSetPlural, jobSetName, propagationPolicy: "Background");
+                context.Debug($"Deleted JobSet {jobSetName}.");
+            }
+            catch (Exception ex) when (IsNotFound(ex))
+            {
+                context.Debug($"JobSet {jobSetName} was already deleted.");
+            }
+            catch (Exception ex)
+            {
+                context.Warning($"Warning: Failed to delete JobSet {jobSetName}: {ex.Message}");
             }
         }
 
@@ -436,7 +719,8 @@ namespace GitHub.Runner.Worker.Container
                 : TimeSpan.FromMinutes(defaultMinutes);
         }
 
-        private async Task<string> WaitForPodIPAsync(IKubernetes client, string podName, string namespaceVal, IExecutionContext context, DateTime startTime)
+        // The token is separate from the job's own so a multi-host job can stop waiting on the other pods when one fails.
+        private async Task<string> WaitForPodIPAsync(IKubernetes client, string podName, string namespaceVal, IExecutionContext context, DateTime startTime, CancellationToken cancellationToken)
         {
             var schedulingTimeout = GetTimeoutMinutes("ACTIONS_RUNNER_WORKFLOW_POD_SCHEDULING_TIMEOUT_MINUTES", 60);
             var startupTimeout = GetTimeoutMinutes("ACTIONS_RUNNER_WORKFLOW_POD_STARTUP_TIMEOUT_MINUTES", 10);
@@ -449,8 +733,8 @@ namespace GitHub.Runner.Worker.Container
             while (true)
             {
                 var pollDelay = (!scheduledAt.HasValue && (DateTime.UtcNow - attemptStartTime).TotalSeconds >= 30) ? UnscheduledPollInterval : PollInterval;
-                await Task.Delay(pollDelay, context.CancellationToken);
-                var polledPod = await ReadPodStatusOrNullAsync(context, client, podName, namespaceVal);
+                await Task.Delay(pollDelay, cancellationToken);
+                var polledPod = await ReadPodStatusOrNullAsync(context, client, podName, namespaceVal, cancellationToken);
                 if (polledPod == null)
                 {
                     throw new WorkflowPodLostException($"Workflow pod {podName} was deleted before it started (its node was likely removed).");
@@ -490,7 +774,7 @@ namespace GitHub.Runner.Worker.Container
                             var events = await client.CoreV1.ListNamespacedEventAsync(
                                 namespaceVal,
                                 fieldSelector: $"involvedObject.name={podName}",
-                                cancellationToken: context.CancellationToken);
+                                cancellationToken: cancellationToken);
                             var scaleEvent = events?.Items?
                                 .Where(e => e.Reason == "FailedScaleUp" || e.Reason == "TriggeredScaleUp" || e.Reason == "NotTriggerScaleUp")
                                 .OrderBy(e => e.LastTimestamp ?? e.EventTime ?? e.Metadata?.CreationTimestamp ?? DateTime.MinValue)
@@ -557,7 +841,8 @@ namespace GitHub.Runner.Worker.Container
         // Looks up the runner pod's UID so the workflow pod can reference it as its owner. The UID must come
         // from the API: an owner reference to a non-existent UID makes Kubernetes GC delete the workflow pod
         // immediately. On any lookup failure we fall back to no owner reference rather than failing the job.
-        private async Task<V1OwnerReference> GetRunnerPodOwnerReferenceAsync(IExecutionContext context, IKubernetes client, string runnerPodName, string namespaceVal)
+        // `consequence` finishes the warning when the lookup fails: what not having the owner reference means for the caller.
+        private async Task<V1OwnerReference> GetRunnerPodOwnerReferenceAsync(IExecutionContext context, IKubernetes client, string runnerPodName, string namespaceVal, string consequence = "workflow pod will not be garbage-collected with the runner pod")
         {
             try
             {
@@ -565,7 +850,7 @@ namespace GitHub.Runner.Worker.Container
                 var ownerRef = BuildRunnerPodOwnerReference(runnerPod);
                 if (ownerRef == null)
                 {
-                    context.Warning($"Warning: Runner pod {runnerPodName} has no UID; workflow pod will not be garbage-collected with the runner pod.");
+                    context.Warning($"Warning: Runner pod {runnerPodName} has no UID; {consequence}.");
                 }
                 return ownerRef;
             }
@@ -575,7 +860,7 @@ namespace GitHub.Runner.Worker.Container
             }
             catch (Exception ex)
             {
-                context.Warning($"Warning: Failed to look up runner pod {runnerPodName} for owner reference; workflow pod will not be garbage-collected with the runner pod: {ex.Message}");
+                context.Warning($"Warning: Failed to look up runner pod {runnerPodName} for owner reference; {consequence}: {ex.Message}");
                 return null;
             }
         }
@@ -719,7 +1004,12 @@ namespace GitHub.Runner.Worker.Container
 
         private Task<V1Pod> ReadPodStatusOrNullAsync(IExecutionContext context, IKubernetes client, string podName, string namespaceVal)
         {
-            return ReadPodOrNullAsync(context, () => client.CoreV1.ReadNamespacedPodStatusAsync(podName, namespaceVal, cancellationToken: context.CancellationToken));
+            return ReadPodStatusOrNullAsync(context, client, podName, namespaceVal, context.CancellationToken);
+        }
+
+        private Task<V1Pod> ReadPodStatusOrNullAsync(IExecutionContext context, IKubernetes client, string podName, string namespaceVal, CancellationToken cancellationToken)
+        {
+            return ReadPodOrNullAsync(context, () => client.CoreV1.ReadNamespacedPodStatusAsync(podName, namespaceVal, cancellationToken: cancellationToken));
         }
 
         // Runs before each recreate. Gives up if the scheduling budget is spent or the runner pod itself is being
@@ -795,6 +1085,16 @@ namespace GitHub.Runner.Worker.Container
         public async Task CleanupJobAsync(IExecutionContext context, List<ContainerInfo> containers)
         {
             Trace.Entering();
+
+            // The JobSet name comes from the runner pod name rather than from anything set during prepare, so
+            // cleanup still finds the JobSet when prepare failed partway.
+            var runnerPodName = Environment.GetEnvironmentVariable("ACTIONS_RUNNER_POD_NAME");
+            if (ParseNumberOfHosts(Environment.GetEnvironmentVariable("ACTIONS_RUNNER_NUMBER_OF_HOSTS")) > 1 && !string.IsNullOrEmpty(runnerPodName))
+            {
+                await DeleteJobSetQuietlyAsync(context, GetJobSetName(runnerPodName));
+                return;
+            }
+
             var jobContainer = containers.Where(c => c.IsJobContainer).SingleOrDefault();
             if (jobContainer == null || string.IsNullOrEmpty(jobContainer.ContainerId))
             {

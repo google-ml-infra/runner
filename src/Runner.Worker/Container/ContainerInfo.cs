@@ -93,6 +93,9 @@ namespace GitHub.Runner.Worker.Container
 
         public string ContainerId { get; set; }
         public string ContainerIP { get; set; }
+        // The IPs of every workflow pod of a multi-host job, ordered by host index. ContainerIP is the first.
+        // Null for a single-host job.
+        public IReadOnlyList<string> WorkerIPs { get; set; }
         public string ContainerDisplayName { get; set; }
         public string ContainerNetwork { get; set; }
         public string ContainerNetworkAlias { get; set; }
