@@ -146,7 +146,7 @@ namespace GitHub.Runner.Worker.Handlers
             return headers;
         }
 
-        public async Task WriteFileAsync(string podIP, string path, Stream content, bool extractTar = false)
+        public virtual async Task WriteFileAsync(string podIP, string path, Stream content, bool extractTar = false)
         {
             var client = GetGrpcClient(podIP);
             using (var call = client.WriteFile(headers: GetHeaders()))
@@ -177,7 +177,7 @@ namespace GitHub.Runner.Worker.Handlers
             }
         }
 
-        public async Task ReadFileAsync(string podIP, string path, Stream outputStream)
+        public virtual async Task ReadFileAsync(string podIP, string path, Stream outputStream)
         {
             var client = GetGrpcClient(podIP);
             var request = new ReadFileRequest
@@ -210,14 +210,33 @@ namespace GitHub.Runner.Worker.Handlers
             Action<string> onError,
             CancellationToken cancellationToken)
         {
-            var podIP = container?.ContainerIP;
-            if (string.IsNullOrEmpty(podIP))
+            var hostIPs = GetHostIPs(container);
+            if (hostIPs.Count == 0)
             {
                 throw new InvalidOperationException("Workflow pod IP is not available.");
             }
-            context.Debug($"Resolved workflow pod IP: {podIP}");
+            context.Debug($"Resolved workflow pod IP: {string.Join(", ", hostIPs)}");
 
-            var client = GetGrpcClient(podIP);
+            var request = BuildExecuteRequest(workingDirectory, fileName, arguments, environment, standardInInput, prependPath);
+            if (hostIPs.Count == 1)
+            {
+                return await ExecuteOnHostAsync(hostIPs[0], request, onOutput, onError, cancellationToken);
+            }
+            return await ExecuteOnAllHostsAsync(context, hostIPs, request, onOutput, onError, cancellationToken);
+        }
+
+        // The IPs of every host of the job: WorkerIPs for a multi-host job, otherwise just the workflow pod.
+        internal static IReadOnlyList<string> GetHostIPs(ContainerInfo container)
+        {
+            if (container?.WorkerIPs?.Count > 0)
+            {
+                return container.WorkerIPs;
+            }
+            return string.IsNullOrEmpty(container?.ContainerIP) ? Array.Empty<string>() : new[] { container.ContainerIP };
+        }
+
+        private static ExecuteRequest BuildExecuteRequest(string workingDirectory, string fileName, string arguments, IDictionary<string, string> environment = null, string standardInInput = null, string prependPath = null)
+        {
             var request = new ExecuteRequest
             {
                 Command = fileName,
@@ -227,12 +246,181 @@ namespace GitHub.Runner.Worker.Handlers
                 PrependPath = prependPath ?? string.Empty
             };
 
-            foreach (var env in environment)
+            foreach (var env in environment ?? new Dictionary<string, string>())
             {
                 // Protobuf MapField throws ArgumentNullException if null values are inserted.
                 request.Environment.Add(env.Key, env.Value ?? string.Empty);
             }
+            return request;
+        }
 
+        // Multi-host: runs the step on every host at once. The first host streams live through the step's
+        // callbacks. The other hosts' output is kept in a file each and shown when the step ends, through the
+        // same callbacks, so workflow commands in it (::add-mask:: in particular) are handled like the first
+        // host's. This is what runner-container-hooks does.
+        private async Task<int> ExecuteOnAllHostsAsync(IExecutionContext context, IReadOnlyList<string> hostIPs, ExecuteRequest request, Action<string> onOutput, Action<string> onError, CancellationToken cancellationToken)
+        {
+            var tempDirectory = HostContext.GetDirectory(WellKnownDirectory.Temp);
+            var outputFiles = hostIPs.Select(ip => Path.Combine(tempDirectory, $"{Guid.NewGuid():N}.log")).ToList();
+            var failedHost = -1;
+            try
+            {
+                int exitCode;
+                (exitCode, failedHost) = await RunOnAllHostsAsync(hostIPs.Count, async (host, token) =>
+                {
+                    try
+                    {
+                        if (host == 0)
+                        {
+                            return await ExecuteOnHostAsync(hostIPs[0], request, onOutput, onError, token);
+                        }
+
+                        using (var kept = new StreamWriter(outputFiles[host]))
+                        {
+                            return await ExecuteOnHostAsync(hostIPs[host], request, kept.WriteLine, kept.WriteLine, token);
+                        }
+                    }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        context.Output($"Host {host} could not run the step: {ex.Message}");
+                        throw;
+                    }
+                }, cancellationToken);
+
+                if (failedHost >= 0)
+                {
+                    context.Output($"Host {failedHost} exited with code {exitCode}. Hosts that were still running the step were stopped.");
+                }
+                return exitCode;
+            }
+            finally
+            {
+                // Every host's masks are registered before any kept output is shown.
+                var masked = Enumerable.Range(1, hostIPs.Count - 1).Where(host => RegisterKeptMasks(context, host, outputFiles[host])).ToList();
+                for (var host = 1; host < hostIPs.Count; host++)
+                {
+                    ShowKeptOutput(context, host, outputFiles[host], onOutput, grouped: host != failedHost, show: masked.Contains(host));
+                }
+            }
+        }
+
+        // Runs a step on every host of a multi-host job. It passes only if every host exits with 0. As soon as
+        // one host fails, the others are stopped and the step fails with that host's exit code, like
+        // runner-container-hooks. Returns the exit code and the host that failed (-1 if none did).
+        internal static async Task<(int ExitCode, int FailedHost)> RunOnAllHostsAsync(int hostCount, Func<int, CancellationToken, Task<int>> runOnHost, CancellationToken cancellationToken)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var hosts = Enumerable.Range(0, hostCount).Select(host => runOnHost(host, cts.Token)).ToList();
+            var running = new List<Task<int>>(hosts);
+            try
+            {
+                while (running.Count > 0)
+                {
+                    var finished = await Task.WhenAny(running);
+                    running.Remove(finished);
+                    var exitCode = await finished;
+                    if (exitCode != 0)
+                    {
+                        return (exitCode, hosts.IndexOf(finished));
+                    }
+                }
+                return (0, -1);
+            }
+            finally
+            {
+                // Hosts are only still running here if one failed or the job was cancelled. Stop them, and wait
+                // until they have, so nothing is still writing their output when the caller shows it.
+                cts.Cancel();
+                try
+                {
+                    await Task.WhenAll(running);
+                }
+                catch
+                {
+                    // They were stopped on purpose; how each one ended doesn't matter.
+                }
+            }
+        }
+
+        private static readonly HashSet<string> _addMaskCommand = new(StringComparer.OrdinalIgnoreCase) { "add-mask" };
+
+        // Registers the ::add-mask:: values in a host's kept output. Showing the output does that too, but not
+        // while the step has command processing switched off (::stop-commands::), and that state carries over
+        // from the first host's output. The line would then be printed as it is, value included. Returns false
+        // if the output could not be read, in which case it must not be shown.
+        private bool RegisterKeptMasks(IExecutionContext context, int host, string outputFile)
+        {
+            try
+            {
+                if (!File.Exists(outputFile))
+                {
+                    return true;
+                }
+                foreach (var line in File.ReadLines(outputFile))
+                {
+                    if ((ActionCommand.TryParseV2(line, _addMaskCommand, out var command) || ActionCommand.TryParse(line, _addMaskCommand, out command))
+                        && !string.IsNullOrWhiteSpace(command.Data))
+                    {
+                        // The same values AddMaskCommandExtension registers.
+                        HostContext.SecretMasker.AddValue(command.Data);
+                        foreach (var item in command.Data.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        {
+                            HostContext.SecretMasker.AddValue(item);
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                context.Warning($"The output of host {host} is not shown because its masks could not be read: {ex.Message}");
+                return false;
+            }
+        }
+
+        // Shows the output kept from one host (unless `show` is off) and deletes the file. This runs while the
+        // step's result or an exception is on its way out, so it never throws.
+        private void ShowKeptOutput(IExecutionContext context, int host, string outputFile, Action<string> onOutput, bool grouped, bool show)
+        {
+            var groupOpen = false;
+            try
+            {
+                if (show && File.Exists(outputFile) && new FileInfo(outputFile).Length > 0)
+                {
+                    context.Output(grouped ? $"##[group]Output from host {host}" : $"Output from host {host}:");
+                    groupOpen = grouped;
+                    foreach (var line in File.ReadLines(outputFile))
+                    {
+                        onOutput?.Invoke(line);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                context.Warning($"Failed to show the output of host {host}: {ex.Message}");
+            }
+            finally
+            {
+                // The file has not been through the secret masker, so it must not stay behind.
+                try
+                {
+                    File.Delete(outputFile);
+                }
+                catch (Exception ex)
+                {
+                    context.Warning($"Failed to delete the kept output of host {host}: {ex.Message}");
+                }
+                if (groupOpen)
+                {
+                    context.Output("##[endgroup]");
+                }
+            }
+        }
+
+        // Runs the command on one host, passing its output to the callbacks, and returns its exit code.
+        internal virtual async Task<int> ExecuteOnHostAsync(string podIP, ExecuteRequest request, Action<string> onOutput, Action<string> onError, CancellationToken cancellationToken)
+        {
+            var client = GetGrpcClient(podIP);
             using (var call = client.Execute(request, headers: GetHeaders(), cancellationToken: cancellationToken))
             {
                 while (await call.ResponseStream.MoveNext(cancellationToken))
@@ -265,6 +453,19 @@ namespace GitHub.Runner.Worker.Handlers
             throw new InvalidOperationException("Workflow agent terminated stream connection without returning exit code.");
         }
 
+        // Each host of a multi-host job has its own /__w, so whatever the runner writes to the workflow pod is
+        // written to every host. `openContent` is called once per host, because a stream can only be sent once.
+        private Task WriteToAllHostsAsync(ContainerInfo container, string path, Func<Stream> openContent, bool extractTar = false)
+        {
+            return Task.WhenAll(GetHostIPs(container).Select(async hostIP =>
+            {
+                using (var content = openContent())
+                {
+                    await WriteFileAsync(hostIP, path, content, extractTar);
+                }
+            }));
+        }
+
         public async Task SyncWebhookPayloadAsync(IExecutionContext context, string localFilePath, string content)
         {
             if (!FeatureManager.IsNoSharedVolumeEnabled()) return;
@@ -277,10 +478,8 @@ namespace GitHub.Runner.Worker.Handlers
                     var fileName = string.IsNullOrEmpty(localFilePath) ? "event.json" : Path.GetFileName(localFilePath);
                     var containerPath = $"/github/workflow/{fileName}";
                     context.Debug($"Syncing event payload to workflow pod: {containerPath}");
-                    using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(content ?? string.Empty)))
-                    {
-                        await WriteFileAsync(podIP, containerPath, stream);
-                    }
+                    var payload = Encoding.UTF8.GetBytes(content ?? string.Empty);
+                    await WriteToAllHostsAsync(context.Global.Container, containerPath, () => new MemoryStream(payload));
                 }
                 catch (Exception ex)
                 {
@@ -304,10 +503,7 @@ namespace GitHub.Runner.Worker.Handlers
             {
                 try
                 {
-                    using (var stream = new MemoryStream())
-                    {
-                        await WriteFileAsync(podIP, containerPath, stream);
-                    }
+                    await WriteToAllHostsAsync(targetContainer, containerPath, () => new MemoryStream());
                 }
                 catch (Exception ex)
                 {
@@ -363,10 +559,7 @@ namespace GitHub.Runner.Worker.Handlers
 
             var remotePath = targetContainer?.TranslateToContainerPath(hostPath) ?? hostPath;
             context.Debug($"Syncing file to workflow pod: {hostPath} -> {remotePath}");
-            using (var stream = File.OpenRead(hostPath))
-            {
-                await WriteFileAsync(podIP, remotePath, stream);
-            }
+            await WriteToAllHostsAsync(targetContainer, remotePath, () => File.OpenRead(hostPath));
         }
 
         // ActionManager extracts downloaded GitHub action repositories under:
@@ -437,10 +630,7 @@ namespace GitHub.Runner.Worker.Handlers
                 await System.Formats.Tar.TarFile.CreateFromDirectoryAsync(directoryToSync, tempTarPath, false);
 
                 var resolvedDirectory = context.Global.Container?.TranslateToContainerPath(directoryToSync) ?? directoryToSync;
-                using (var stream = File.OpenRead(tempTarPath))
-                {
-                    await WriteFileAsync(podIP, resolvedDirectory, stream, extractTar: true);
-                }
+                await WriteToAllHostsAsync(context.Global.Container, resolvedDirectory, () => File.OpenRead(tempTarPath), extractTar: true);
             }
             finally
             {
@@ -489,16 +679,11 @@ namespace GitHub.Runner.Worker.Handlers
 
             context.Debug($"Archiving directory inside container: {containerPath} -> {remoteTarPath}");
 
+            // On a multi-host job this reads from the first host only, like the other reads from the workflow pod.
             var tarArgs = $"-cf {remoteTarPath} -C '{parentDir}' '{dirName}'";
-            var exitCode = await ExecuteAsync(
-                context,
-                container,
-                workingDirectory: "/",
-                fileName: "tar",
-                arguments: tarArgs,
-                environment: new Dictionary<string, string>(),
-                standardInInput: null,
-                prependPath: null,
+            var exitCode = await ExecuteOnHostAsync(
+                podIP,
+                BuildExecuteRequest(workingDirectory: "/", fileName: "tar", arguments: tarArgs),
                 onOutput: line => context.Debug($"tar stdout: {line}"),
                 onError: line => context.Warning($"tar stderr: {line}"),
                 cancellationToken: context.CancellationToken);
@@ -547,15 +732,9 @@ namespace GitHub.Runner.Worker.Handlers
                 try
                 {
                     context.Debug($"Cleaning up remote tarball inside container: {remoteTarPath}");
-                    await ExecuteAsync(
-                        context,
-                        container,
-                        workingDirectory: "/",
-                        fileName: "rm",
-                        arguments: $"-f {remoteTarPath}",
-                        environment: new Dictionary<string, string>(),
-                        standardInInput: null,
-                        prependPath: null,
+                    await ExecuteOnHostAsync(
+                        podIP,
+                        BuildExecuteRequest(workingDirectory: "/", fileName: "rm", arguments: $"-f {remoteTarPath}"),
                         onOutput: null,
                         onError: null,
                         cancellationToken: context.CancellationToken);
