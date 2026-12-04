@@ -319,6 +319,9 @@ namespace GitHub.Runner.Common.Tests.Worker
             Assert.Equal("true", template.GetProperty("metadata").GetProperty("annotations").GetProperty("gke-gcsfuse/volumes").GetString());
             Assert.Equal("Never", template.GetProperty("spec").GetProperty("restartPolicy").GetString());
             Assert.Equal("4", template.GetProperty("spec").GetProperty("containers")[0].GetProperty("resources").GetProperty("limits").GetProperty("google.com/tpu").GetString());
+
+            // The owner reference is the only cleanup path outside the runner, so there is no JobSet without one.
+            Assert.Throws<ArgumentNullException>(() => KubernetesManager.BuildJobSet("jobset-pool-abc123", pod, 4, "pool-abc123", null));
         }
 
         private static readonly Expression<Func<ICustomObjectsOperations, Task<HttpOperationResponse<object>>>> CreateJobSetCall = c =>
@@ -327,15 +330,20 @@ namespace GitHub.Runner.Common.Tests.Worker
         private static readonly Expression<Func<ICustomObjectsOperations, Task<HttpOperationResponse<object>>>> DeleteJobSetCall = c =>
             c.DeleteNamespacedCustomObjectWithHttpMessagesAsync("jobset.x-k8s.io", "v1alpha2", "ns", "jobsets", "jobset-pool-abc123", It.IsAny<V1DeleteOptions>(), It.IsAny<int?>(), It.IsAny<bool?>(), "Background", It.IsAny<string>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>());
 
-        // The scenario is "ok", "missing-pod" (one host's pod never appears), "failed-pod", "no-runner-pod" or "forbidden".
+        // Scenarios: "ok" (the pods show up on the second list), "missing-pod" (one host's pod never appears),
+        // "failed-pod" (host 1 fails while the others are still pending), "no-runner-pod", and three create
+        // failures: "forbidden" (RBAC), "denied" (a 403 from admission, not RBAC) and "not-installed" (404).
+        // Every part of expectedError, split on '|', has to be in the error.
         [Theory]
         [Trait("Level", "L0")]
         [Trait("Category", "Worker")]
         [InlineData("ok", null, 1, 0)]
-        [InlineData("missing-pod", "has 2 of 3 pods", 1, 1)]
-        [InlineData("failed-pod", "entered failed phase", 1, 1)]
+        [InlineData("missing-pod", "has 2 of 3 pods|FailedCreate: exceeded quota", 1, 1)]
+        [InlineData("failed-pod", "workers-0-1-abcde entered failed phase", 1, 1)]
         [InlineData("no-runner-pod", "could not be looked up", 0, 0)]
         [InlineData("forbidden", "create jobsets", 1, 0)]
+        [InlineData("denied", "HttpOperationException", 1, 0)]
+        [InlineData("not-installed", "is not installed", 1, 0)]
         public async Task PrepareJobAsync_MultiHostCreatesJobSetAndWaitsForEveryHost(string scenario, string expectedError, int expectedCreates, int expectedDeletes)
         {
             // Listed out of order on purpose: hosts are ordered by completion index, not by list position.
@@ -350,21 +358,32 @@ namespace GitHub.Runner.Common.Tests.Worker
                 .Returns(() => scenario == "no-runner-pod"
                     ? throw NotFound()
                     : Task.FromResult(new HttpOperationResponse<V1Pod> { Body = new V1Pod { Metadata = new V1ObjectMeta { Name = "pool-abc123", Uid = "uid-1" } } }));
-            customObjects.Setup(CreateJobSetCall)
-                .Returns(() => scenario == "forbidden" ? throw HttpError(HttpStatusCode.Forbidden) : Task.FromResult(new HttpOperationResponse<object> { Body = new object() }));
+            customObjects.Setup(CreateJobSetCall).Returns(() => scenario switch
+            {
+                "forbidden" => throw HttpError(HttpStatusCode.Forbidden, "jobsets.jobset.x-k8s.io is forbidden: User \"system:serviceaccount:ns:runner-serviceaccount\" cannot create resource \"jobsets\" in API group \"jobset.x-k8s.io\" in the namespace \"ns\""),
+                "denied" => throw HttpError(HttpStatusCode.Forbidden, "admission webhook \"policy\" denied the request"),
+                "not-installed" => throw NotFound(),
+                _ => Task.FromResult(new HttpOperationResponse<object> { Body = new object() }),
+            });
             customObjects.Setup(DeleteJobSetCall).ReturnsAsync(new HttpOperationResponse<object> { Body = new object() });
+            var listCalls = 0;
             coreV1.Setup(c => c.ListNamespacedPodWithHttpMessagesAsync("ns", It.IsAny<bool?>(), It.IsAny<string>(), It.IsAny<string>(), "jobset.sigs.k8s.io/jobset-name=jobset-pool-abc123", It.IsAny<int?>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<int?>(), It.IsAny<bool?>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync(new HttpOperationResponse<V1PodList> { Body = new V1PodList { Items = pods } });
+                .Returns(() => Task.FromResult(new HttpOperationResponse<V1PodList> { Body = new V1PodList { Items = scenario == "ok" && listCalls++ == 0 ? new List<V1Pod>() : pods } }));
+            coreV1.Setup(c => c.ListNamespacedEventWithHttpMessagesAsync("ns", It.IsAny<bool?>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int?>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>(), It.IsAny<int?>(), It.IsAny<bool?>(), It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new HttpOperationResponse<Corev1EventList> { Body = new Corev1EventList { Items = new List<Corev1Event> { new Corev1Event { Type = "Warning", Reason = "FailedCreate", Message = "exceeded quota" } } } });
             coreV1.Setup(c => c.ReadNamespacedPodStatusWithHttpMessagesAsync(It.IsAny<string>(), "ns", It.IsAny<bool?>(), It.IsAny<IReadOnlyDictionary<string, IReadOnlyList<string>>>(), It.IsAny<CancellationToken>()))
                 .Returns((string name, string ns, bool? pretty, IReadOnlyDictionary<string, IReadOnlyList<string>> headers, CancellationToken token) =>
                 {
                     var index = name.Split('-')[^2];
-                    var phase = scenario == "failed-pod" && index == "1" ? "Failed" : "Running";
+                    var phase = scenario != "failed-pod" ? "Running" : index == "1" ? "Failed" : "Pending";
                     return Task.FromResult(new HttpOperationResponse<V1Pod> { Body = new V1Pod { Status = new V1PodStatus { Phase = phase, PodIP = $"10.0.0.{index}" } } });
                 });
 
             using var hc = new TestHostContext(this);
             var manager = CreateMultiHostManager(hc, coreV1, customObjects);
+            manager.JobSetPodsCreatedTimeout = scenario == "missing-pod" ? TimeSpan.Zero : TimeSpan.FromSeconds(30);
+            // The pending hosts in "failed-pod" have to yield between polls for the failing host to be seen.
+            manager.PollInterval = scenario == "failed-pod" ? TimeSpan.FromMilliseconds(1) : TimeSpan.Zero;
             var jobContainer = new ContainerInfo { ContainerImage = "image", IsJobContainer = true };
 
             await RunWithHostsAsync("3", async () =>
@@ -376,11 +395,17 @@ namespace GitHub.Runner.Common.Tests.Worker
                     Assert.Equal(new[] { "10.0.0.0", "10.0.0.1", "10.0.0.2" }, jobContainer.WorkerIPs);
                     Assert.Equal("10.0.0.0", jobContainer.ContainerIP);
                     Assert.Equal("jobset-pool-abc123", jobContainer.ContainerId);
+
+                    // What was sent has to be a JobSet for all three hosts, owned by the runner pod.
+                    using var body = JsonDocument.Parse(KubernetesJson.Serialize(customObjects.Invocations.Single(i => i.Method.Name.StartsWith("Create")).Arguments[0]));
+                    Assert.Equal(3, body.RootElement.GetProperty("spec").GetProperty("replicatedJobs")[0].GetProperty("template").GetProperty("spec").GetProperty("parallelism").GetInt32());
+                    Assert.Equal("uid-1", body.RootElement.GetProperty("metadata").GetProperty("ownerReferences")[0].GetProperty("uid").GetString());
                 }
                 else
                 {
-                    var ex = await Assert.ThrowsAnyAsync<Exception>(() => prepare);
-                    Assert.Contains(expectedError, ex.Message);
+                    // The time limit turns a wait that never stops into a failure instead of a hung test run.
+                    var ex = await Assert.ThrowsAnyAsync<Exception>(() => prepare.WaitAsync(TimeSpan.FromSeconds(30)));
+                    Assert.All(expectedError.Split('|'), part => Assert.Contains(part, ex.Message));
                 }
             });
 
@@ -388,12 +413,14 @@ namespace GitHub.Runner.Common.Tests.Worker
             customObjects.Verify(DeleteJobSetCall, Times.Exactly(expectedDeletes));
         }
 
+        // Without a container id, cleanup still has to work, because prepare can fail before setting any state.
+        // With one, it must not go on to delete a single workflow pod as well.
         [Theory]
         [Trait("Level", "L0")]
         [Trait("Category", "Worker")]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task CleanupJobAsync_MultiHostDeletesJobSetAndTreatsNotFoundAsDone(bool alreadyGone)
+        [InlineData(false, null)]
+        [InlineData(true, "jobset-pool-abc123")]
+        public async Task CleanupJobAsync_MultiHostDeletesJobSetAndTreatsNotFoundAsDone(bool alreadyGone, string containerId)
         {
             var customObjects = new Mock<ICustomObjectsOperations>();
             customObjects.Setup(DeleteJobSetCall)
@@ -402,8 +429,7 @@ namespace GitHub.Runner.Common.Tests.Worker
             var manager = CreateMultiHostManager(hc, new Mock<ICoreV1Operations>(), customObjects);
             var ec = CreateExecutionContext();
 
-            // No container id: cleanup has to work even when prepare failed before setting any state.
-            await RunWithHostsAsync("3", () => manager.CleanupJobAsync(ec.Object, new List<ContainerInfo> { new ContainerInfo { IsJobContainer = true } }));
+            await RunWithHostsAsync("3", () => manager.CleanupJobAsync(ec.Object, new List<ContainerInfo> { new ContainerInfo { IsJobContainer = true, ContainerId = containerId } }));
 
             customObjects.Verify(DeleteJobSetCall, Times.Once);
             ec.Verify(x => x.AddIssue(It.IsAny<Issue>(), It.IsAny<ExecutionContextLogOptions>()), Times.Never);
@@ -451,9 +477,9 @@ namespace GitHub.Runner.Common.Tests.Worker
             return HttpError(HttpStatusCode.NotFound);
         }
 
-        private static HttpOperationException HttpError(HttpStatusCode statusCode)
+        private static HttpOperationException HttpError(HttpStatusCode statusCode, string content = "")
         {
-            return new HttpOperationException { Response = new HttpResponseMessageWrapper(new HttpResponseMessage(statusCode), string.Empty) };
+            return new HttpOperationException { Response = new HttpResponseMessageWrapper(new HttpResponseMessage(statusCode), content) };
         }
     }
 }
